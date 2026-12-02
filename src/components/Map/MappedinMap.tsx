@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
-  getMapData,
+  Coordinate,
   show3dMap,
   type MapData,
   type MapView,
@@ -16,10 +17,10 @@ import {
   initProgressiveLabeling,
   type ProgressiveLabelingController,
 } from '../../utils/mapStyleUtils';
+import { syncNavigationFloorAndPathVisibility } from '../../utils/routeUtils';
+import { renderRouteWaypointMarkers } from '../../utils/navigationMarkerUtils';
+import { loadCampusMapData } from '../../utils/mapDataLoader';
 
-const MAPPEDIN_KEY = 'mik_XGjrdBlPX6mgvmk3g56c007c8';
-const MAPPEDIN_SECRET = 'mis_rPnCzgBR8o48FXMnRCAtqMioa2KRtNGdZPXBwrRdCaC8c901044';
-const MAP_ID = '68d9d5d23b59c2000bfb9e9f';
 const ANIMATION_DURATION = 150;
 
 export const MappedinMap: React.FC = () => {
@@ -33,15 +34,26 @@ export const MappedinMap: React.FC = () => {
     setError,
     syncFromMapView,
     setZoomLevel,
+    setFloor,
     isLoading,
     error,
-    directionsMode,
     selectedFloorId,
     floors,
-  } = useMapStore();
-
-  const currentFloor = floors.find((f) => f.id === selectedFloorId);
-  const currentFloorName = currentFloor?.name || '';
+  } = useMapStore(
+    useShallow((s) => ({
+      setMapData: s.setMapData,
+      setMapView: s.setMapView,
+      setLoading: s.setLoading,
+      setError: s.setError,
+      syncFromMapView: s.syncFromMapView,
+      setZoomLevel: s.setZoomLevel,
+      setFloor: s.setFloor,
+      isLoading: s.isLoading,
+      error: s.error,
+      selectedFloorId: s.selectedFloorId,
+      floors: s.floors,
+    }))
+  );
 
   useEffect(() => {
     let isCancelled = false;
@@ -66,16 +78,13 @@ export const MappedinMap: React.FC = () => {
         floorToShowByBuilding.get(building.id) ?? building.defaultFloor;
       if (!floorToShow) return;
 
-      const height = 10 * elevation;
       for (const floor of building.floors) {
         if (floor.id === floorToShow.id) {
           mapView.updateState(floor, {
             visible: true,
-            altitude: height,
+            altitude: 0,
             footprint: {
-              visible: elevation > 0,
-              height,
-              altitude: -height,
+              visible: false,
             },
           });
         } else {
@@ -140,27 +149,6 @@ export const MappedinMap: React.FC = () => {
       return w > 0 && h > 0;
     }
 
-    async function fetchMapDataWithRetry(retries = 3): Promise<MapData> {
-      let lastError: any = null;
-      for (let attempt = 1; attempt <= retries; attempt++) {
-        if (isCancelled) throw new Error('Initialization cancelled');
-        try {
-          return await getMapData({
-            key: MAPPEDIN_KEY,
-            secret: MAPPEDIN_SECRET,
-            mapId: MAP_ID,
-          });
-        } catch (err: any) {
-          lastError = err;
-          if (attempt === retries || isCancelled) break;
-          const isRateLimit = String(err?.message || err).includes('429');
-          const delay = isRateLimit ? attempt * 1500 : attempt * 800;
-          await new Promise((res) => setTimeout(res, delay));
-        }
-      }
-      throw lastError || new Error('Failed to fetch map data');
-    }
-
     async function initMap() {
       try {
         setLoading(true);
@@ -177,17 +165,47 @@ export const MappedinMap: React.FC = () => {
           containerRef.current.style.position = 'relative';
         }
 
-        const data = await fetchMapDataWithRetry();
+        const data = await loadCampusMapData();
         if (isCancelled || !containerRef.current) return;
 
-        const view = await show3dMap(containerRef.current, data);
+        const allFloors = data.getByType('floor') as Floor[];
+        const initialGroundFloor = allFloors.find(
+          (f) => f.name?.toLowerCase().includes('ground') || f.elevation === 0
+        );
+        const isMobileViewport =
+          typeof window !== 'undefined' && window.innerWidth < 768;
+
+        const view = await show3dMap(containerRef.current, data, {
+          pitch: 0,
+          bearing: 0,
+          initialFloor: initialGroundFloor,
+          outdoorView: {
+            enabled: true,
+            lowDpi: isMobileViewport,
+          },
+          style: {
+            wallTopColor: '#475569',
+            outlines: true,
+            shading: true,
+          },
+        });
         if (isCancelled) {
           try {
             view.destroy();
-          } catch (e) {}
+          } catch (e) { }
           return;
         }
         mapViewInstance = view;
+
+        // Lock camera to strict 2D top-down pan & zoom view
+        view.Camera.setMinPitch(0);
+        view.Camera.setMaxPitch(0);
+        view.Camera.set({ pitch: 0, bearing: 0 });
+        view.Camera.interactions.set({
+          pan: true,
+          zoom: true,
+          bearingAndPitch: false,
+        });
 
         // 1. Activate and style spaces using predefined COLOR_GROUPS
         applySpaceColors(view, data);
@@ -206,12 +224,14 @@ export const MappedinMap: React.FC = () => {
           data,
           (buildingId) => {
             useMapStore.getState().setBuilding(buildingId);
-          }
+          },
+          Coordinate
         );
 
-        // Sync initial zoom level state
+        // Sync initial zoom & bearing state
         setZoomLevel(view.Camera.zoomLevel);
         let lastZoom = view.Camera.zoomLevel;
+        let lastBearing = view.Camera.bearing ?? 0;
 
         view.on('camera-change', (transform) => {
           if (isCancelled) return;
@@ -219,6 +239,11 @@ export const MappedinMap: React.FC = () => {
           if (Math.abs(zoom - lastZoom) >= 0.25) {
             lastZoom = zoom;
             setZoomLevel(zoom);
+          }
+          const bearing = transform?.bearing ?? view.Camera.bearing ?? 0;
+          if (Math.abs(bearing - lastBearing) >= 2) {
+            lastBearing = bearing;
+            useMapStore.getState().setCameraBearing(bearing);
           }
         });
 
@@ -261,33 +286,29 @@ export const MappedinMap: React.FC = () => {
           elevation = newFloor.elevation;
           updateFloorsToShow(data);
 
-          const { activeDirections, directionsMode } = useMapStore.getState();
+          const { activeDirections, activeRouteSummary, activeStepIndex, directionsMode } =
+            useMapStore.getState();
 
           if (directionsMode !== 'none' && activeDirections) {
             try {
-              view.updateState(newFloor, { visible: true });
-              view.Navigation.draw(activeDirections, {
-                setMapToDeparture: false,
-                setMapOnConnectionClick: true,
-                animatePathDrawing: false,
-                pathOptions: {
-                  color: '#003BAF',
-                  accentColor: '#ffffff',
-                  displayArrowsOnPath: true,
-                  animateArrowsOnPath: true,
-                  showPulse: false,
-                  width: 3.0,
-                  __EXPERIMENTAL__CONNECTION_COLOR: '#003BAF',
-                  __EXPERIMENTAL__CONNECTION_DASHED: false,
-                },
-                markerOptions: {
-                  departureColor: '#003BAF',
-                  destinationColor: '#DC2626',
-                  animated: true,
-                },
-              });
+              syncNavigationFloorAndPathVisibility(view, data, newFloor, activeDirections);
+              if (activeRouteSummary?.steps?.length) {
+                renderRouteWaypointMarkers(
+                  view,
+                  activeRouteSummary.steps,
+                  activeStepIndex,
+                  newFloor.id,
+                  (pickedIdx) => {
+                    const st = useMapStore.getState();
+                    if (st.directionsMode === 'setup') {
+                      st.setDirectionsMode('navigating');
+                    }
+                    st.setActiveStepIndex(pickedIdx);
+                  }
+                );
+              }
             } catch (e) {
-              console.warn('Failed to redraw navigation on floor change:', e);
+              console.warn('Failed to sync navigation floor visibility:', e);
             }
           } else {
             // Keep all facades open so building space colors remain permanent during zoom/pan
@@ -297,21 +318,80 @@ export const MappedinMap: React.FC = () => {
                 openFacade(fs.facade, view);
               }
             });
-
-            // Re-apply space colors on floor change for complete color consistency
-            applySpaceColors(view, data);
           }
 
           syncFromMapView(newFloor);
         });
 
-        // Click listener to select room/space and show popup marker on exact location
+        // Sync active navigation step when user clicks a stairs/elevator connection marker on the map
+        view.on('navigation-connection-click', (payload) => {
+          if (isCancelled) return;
+          const state = useMapStore.getState();
+          const parsedSteps = state.activeRouteSummary?.steps || [];
+          const rawInstructions: any[] = state.activeDirections?.instructions || [];
+          if (parsedSteps.length === 0) return;
+
+          const targetFloorId = payload?.toFloor?.id;
+          const rawIdx = rawInstructions.findIndex((inst) => inst === payload?.instruction);
+
+          let matchedStepIdx = -1;
+          if (rawIdx !== -1) {
+            const connStepIdx = parsedSteps.findIndex((s) =>
+              s.rawInstructionIndexes.includes(rawIdx)
+            );
+            if (connStepIdx !== -1) {
+              const connStep = parsedSteps[connStepIdx];
+              matchedStepIdx =
+                connStep?.isFloorChange && connStepIdx + 1 < parsedSteps.length
+                  ? connStepIdx + 1
+                  : connStepIdx;
+            }
+          }
+          if (matchedStepIdx === -1 && targetFloorId) {
+            matchedStepIdx = parsedSteps.findIndex((s) => s.floorId === targetFloorId);
+          }
+
+          if (matchedStepIdx !== -1) {
+            if (state.directionsMode === 'setup') {
+              state.setDirectionsMode('navigating');
+            }
+            state.setActiveStepIndex(matchedStepIdx);
+          }
+        });
+
+        // Click listener to select indoor room/space or pick origin/destination on map
         view.on('click', (event) => {
           if (isCancelled) return;
-          const clickedSpace = event.spaces?.[0];
-          if (clickedSpace) {
-            useMapStore.getState().selectSearchResult(clickedSpace);
+          const storeState = useMapStore.getState();
+          // Do not abort active turn-by-turn navigation on stray map room clicks
+          if (storeState.directionsMode === 'navigating' && !storeState.mapPickTarget) return;
+          const indoorSpaces = (event.spaces || []).filter((s) => {
+            const stackName = (
+              s.floor?.floorStack?.name ||
+              s.floor?.name ||
+              s.name ||
+              ''
+            ).toLowerCase();
+            return !stackName.includes('outdoor') && !stackName.includes('grounds');
+          });
+          if (indoorSpaces.length === 0) return;
+
+          const clickedSpace =
+            indoorSpaces.find((s) => s.name || (s as any).locations?.length) ||
+            indoorSpaces[0];
+          const linkedLocation = (clickedSpace as any).locations?.[0];
+          const labelText = event.labels?.[0]?.text;
+          const targetItem =
+            !clickedSpace.name && linkedLocation?.name ? linkedLocation : clickedSpace;
+          const labelOverride =
+            !targetItem.name && labelText ? labelText : undefined;
+
+          if (storeState.mapPickTarget) {
+            storeState.handleMapRoomPick(targetItem);
+            return;
           }
+
+          storeState.selectSearchResult(targetItem, event.coordinate, labelOverride);
         });
 
         if (!isCancelled) {
@@ -336,12 +416,12 @@ export const MappedinMap: React.FC = () => {
       if (progressiveController) {
         try {
           progressiveController.destroy();
-        } catch (e) {}
+        } catch (e) { }
       }
       if (mapViewInstance) {
         try {
           mapViewInstance.destroy();
-        } catch (e) {}
+        } catch (e) { }
       }
     };
   }, [setMapData, setMapView, setLoading, setError, syncFromMapView, setZoomLevel]);
@@ -379,21 +459,28 @@ export const MappedinMap: React.FC = () => {
       />
       <ZoomControls />
 
-      {/* Dynamic Floating Floor Indicator Overlay during Navigation */}
-      {directionsMode === 'navigating' && currentFloorName && (
-        <div className="absolute top-4 right-4 z-20 pointer-events-auto bg-[#5c0628]/95 text-white backdrop-blur-md px-4 py-2.5 rounded-2xl shadow-2xl border border-white/20 flex items-center gap-3 animate-fadeIn">
-          <div className="relative flex items-center justify-center">
-            <span className="w-3 h-3 rounded-full bg-amber-400 animate-ping absolute" />
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 relative" />
-          </div>
-          <div className="flex flex-col">
-            <span className="text-[10px] font-black uppercase tracking-wider text-rose-200">
-              Active Map View
-            </span>
-            <span className="text-xs font-extrabold tracking-tight">
-              {currentFloorName}
-            </span>
-          </div>
+      {/* Desktop Floating Floor Switcher */}
+      {floors.length > 0 && (
+        <div className="hidden md:flex absolute top-4 right-4 z-20 max-w-[calc(100vw-430px)] overflow-x-auto no-scrollbar pointer-events-auto bg-white/95 backdrop-blur-md px-2 py-1.5 rounded-2xl shadow-lg border border-gray-200/80 items-center gap-1 animate-fadeIn">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 px-2 select-none flex-shrink-0">
+            Floor
+          </span>
+          {floors.map((floor) => {
+            const isSelected = floor.id === selectedFloorId;
+            return (
+              <button
+                key={floor.id}
+                onClick={() => setFloor(floor.id)}
+                title={`Switch to ${floor.name}`}
+                className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex-shrink-0 ${isSelected
+                  ? 'bg-[#d9232e] text-white shadow-sm'
+                  : 'text-gray-700 hover:bg-gray-100 hover:text-gray-900'
+                  }`}
+              >
+                {floor.name}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

@@ -1,10 +1,16 @@
 import React, { useEffect } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { QRCodeSVG } from 'qrcode.react';
 import { useMapStore } from '../../store/useMapStore';
 import { ClearIcon } from './Icons';
 
 export const QRCodeModal: React.FC = () => {
-  const { qrModalUrl, closeQrModal } = useMapStore();
+  const { qrModalUrl, closeQrModal } = useMapStore(
+    useShallow((s) => ({
+      qrModalUrl: s.qrModalUrl,
+      closeQrModal: s.closeQrModal,
+    }))
+  );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

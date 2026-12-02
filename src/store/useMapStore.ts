@@ -1,7 +1,30 @@
 import { create } from 'zustand';
 import type { MapData, MapView, FloorStack, Floor } from '@mappedin/mappedin-js';
-import { showSearchLocationMarker, clearSearchLocationMarker, getMarkerTarget } from '../utils/searchMarkerUtils';
-import { showStepMarker, clearStepMarker } from '../utils/navigationMarkerUtils';
+import {
+  showSearchLocationMarker,
+  clearSearchLocationMarker,
+  showYouAreHereMarker,
+  getMarkerTarget,
+} from '../utils/searchMarkerUtils';
+import {
+  highlightSelectedSpace,
+  highlightCategorySpaces,
+} from '../utils/mapStyleUtils';
+import {
+  showStepMarker,
+  clearStepMarker,
+  getNavigationDrawOptions,
+  drawActiveStepSegmentOverlay,
+  clearHighlightedStepOnPath,
+  renderRouteWaypointMarkers,
+  clearRouteWaypointMarkers,
+} from '../utils/navigationMarkerUtils';
+import {
+  analyzeRoute,
+  extractFloorFromItem,
+  syncNavigationFloorAndPathVisibility,
+  type RouteSummary,
+} from '../utils/routeUtils';
 
 export function cleanString(str: string): string {
   if (!str) return '';
@@ -25,9 +48,14 @@ export function sortBuildings(buildings: FloorStack[]): FloorStack[] {
 export interface SearchEntry {
   item: any;
   searchText: string;
+  searchTokens: string[];
   roomName: string;
   buildingName: string;
+  buildingId?: string;
   floorName?: string;
+  floorId?: string;
+  lat?: number;
+  lon?: number;
   catNames?: string;
   cleanRoom: string;
   cleanBuilding: string;
@@ -35,124 +63,246 @@ export interface SearchEntry {
   cleanCombined: string;
 }
 
+export function extractLatLon(item: any): { lat: number; lon: number } | null {
+  const target = getMarkerTarget(item);
+  if (target && typeof target.latitude === 'number' && typeof target.longitude === 'number') {
+    return { lat: target.latitude, lon: target.longitude };
+  }
+  const c = item?.center || item?.space?.center || item?.spaces?.[0]?.center;
+  if (c && typeof c.latitude === 'number' && typeof c.longitude === 'number') {
+    return { lat: c.latitude, lon: c.longitude };
+  }
+  return null;
+}
+
+/**
+ * Fast planar Haversine approximation in meters between two campus items.
+ */
+export function computeApproxDistanceMeters(itemA: any, itemB: any): number | null {
+  if (!itemA || !itemB) return null;
+  const a = extractLatLon(itemA);
+  const b = extractLatLon(itemB);
+  if (!a || !b) return null;
+
+  const R = 6371000;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
+  const cosLat = Math.cos(((a.lat + b.lat) * 0.5 * Math.PI) / 180);
+  const x = dLon * cosLat * R;
+  const y = dLat * R;
+  return Math.round(Math.sqrt(x * x + y * y));
+}
+
+/**
+ * Bounded 1-edit-distance check for typo tolerance on tokens >= 4 characters
+ * (e.g. "washrom" -> "washroom", "libary" -> "library", "elevater" -> "elevator").
+ */
+function isWithinOneEdit(a: string, b: string): boolean {
+  const lenA = a.length;
+  const lenB = b.length;
+  if (lenA < 4 || lenB < 4 || Math.abs(lenA - lenB) > 1) return false;
+  if (a[0] !== b[0]) return false; // Same leading letter keeps matches fast and accurate
+
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < lenA && j < lenB) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      edits++;
+      if (edits > 1) return false;
+      if (lenA > lenB) i++;
+      else if (lenB > lenA) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  if (i < lenA || j < lenB) edits++;
+  return edits <= 1;
+}
+
+const SYNONYM_MAP: Record<string, string[]> = {
+  washroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc', 'mens', 'womens'],
+  restroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
+  bathroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
+  toilet: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
+  accessible: ['accessible', 'wheelchair', 'elevator', 'barrierfree'],
+  elevator: ['elevator', 'lift'],
+  stairs: ['stairs', 'stairwell', 'steps'],
+  food: ['cafe', 'dining', 'cafeteria', 'food', 'restaurant', 'timhortons', 'subway', 'oasis', 'starbucks'],
+  cafe: ['cafe', 'dining', 'cafeteria', 'food', 'coffee', 'timhortons', 'subway', 'oasis', 'starbucks'],
+  coffee: ['cafe', 'coffee', 'timhortons', 'starbucks'],
+  transit: ['bus', 'ltc', 'transit', 'stop', 'bike', 'bicycle'],
+  bus: ['bus', 'ltc', 'transit', 'stop'],
+  bike: ['bike', 'bicycle', 'rack'],
+  parking: ['parking', 'lot'],
+  service: ['service', 'registrar', 'advising', 'admissions', 'financial', 'security', 'information', 'counseling', 'career'],
+  library: ['library', 'learning', 'commons', 'study', 'l1003'],
+  gym: ['wellness', 'fitness', 'gym', 'recreation'],
+  sub: ['studentcentre', 'sc', 'sub', 'forwell', 'oasis', 'fsu'],
+};
+
+function expandQueryToken(cleanTok: string): string[] {
+  if (!cleanTok) return [];
+  const expanded = new Set<string>([cleanTok]);
+  for (const [key, list] of Object.entries(SYNONYM_MAP)) {
+    if (key === cleanTok || list.includes(cleanTok)) {
+      list.forEach((item) => expanded.add(item));
+    }
+  }
+  return Array.from(expanded);
+}
+
 export function filterAndSortSearchEntries(
   entries: SearchEntry[],
   query: string,
-  selectedBuildingId?: string
+  selectedBuildingId?: string,
+  options?: {
+    referenceItem?: any;
+    selectedFloorId?: string;
+  }
 ): SearchEntry[] {
   const rawQuery = (query || '').trim().toLowerCase();
   const cleanQuery = cleanString(rawQuery);
 
   if (!cleanQuery) {
-    let sorted = [...entries];
+    const sorted = [...entries];
     if (selectedBuildingId) {
-      const inBuilding = sorted.filter(
-        (entry) =>
-          entry.item.floor?.floorStack?.id === selectedBuildingId ||
-          entry.item.location?.floor?.floorStack?.id === selectedBuildingId
-      );
-      const other = sorted.filter(
-        (entry) =>
-          entry.item.floor?.floorStack?.id !== selectedBuildingId &&
-          entry.item.location?.floor?.floorStack?.id !== selectedBuildingId
-      );
-      sorted = [...inBuilding, ...other];
-    } else {
-      sorted.sort((a, b) => {
-        const comp = a.cleanRoom.localeCompare(b.cleanRoom, undefined, { numeric: true, sensitivity: 'base' });
-        if (comp !== 0) return comp;
-        return a.cleanBuilding.localeCompare(b.cleanBuilding, undefined, { numeric: true, sensitivity: 'base' });
-      });
+      const inBuilding = sorted.filter((entry) => entry.buildingId === selectedBuildingId);
+      const other = sorted.filter((entry) => entry.buildingId !== selectedBuildingId);
+      return [...inBuilding, ...other];
     }
+    sorted.sort((a, b) => {
+      const comp = a.cleanRoom.localeCompare(b.cleanRoom, undefined, { numeric: true, sensitivity: 'base' });
+      if (comp !== 0) return comp;
+      return a.cleanBuilding.localeCompare(b.cleanBuilding, undefined, { numeric: true, sensitivity: 'base' });
+    });
     return sorted;
   }
 
-  // Synonym map for common searches
-  const synonyms: Record<string, string[]> = {
-    washroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
-    restroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
-    bathroom: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
-    toilet: ['washroom', 'restroom', 'bathroom', 'toilet', 'wc'],
-    elevator: ['elevator', 'lift'],
-    food: ['cafe', 'dining', 'cafeteria', 'food', 'restaurant', 'snack', 'tim hortons', 'subway', 'amenity'],
-    coffee: ['cafe', 'coffee', 'tim hortons', 'starbucks'],
-    amenity: ['amenity', 'cafe', 'dining', 'water', 'fountain', 'information', 'desk', 'service', 'vending'],
-    room: ['room', 'lab', 'office', 'classroom', 'hall'],
-  };
+  // Split multi-word queries ("c washroom", "b floor 2") into cleaned tokens
+  const rawTokens = rawQuery
+    .split(/\s+/)
+    .map((t) => cleanString(t))
+    .filter(Boolean);
+  const expandedTokenGroups = rawTokens.map((tok) => expandQueryToken(tok));
 
-  let targetTerms = [rawQuery];
-  for (const [key, list] of Object.entries(synonyms)) {
-    if (list.includes(rawQuery)) {
-      targetTerms = list;
-      break;
-    }
-  }
+  const refCoords = options?.referenceItem ? extractLatLon(options.referenceItem) : null;
+  const refFloorId =
+    extractFloorFromItem(options?.referenceItem)?.id || options?.selectedFloorId || '';
+  const refBuildingId =
+    extractFloorFromItem(options?.referenceItem)?.floorStack?.id || selectedBuildingId || '';
 
-  const cleanTargetTerms = targetTerms.map((t) => cleanString(t)).filter(Boolean);
+  const isAmenityQuery = rawTokens.some((tok) =>
+    ['washroom', 'restroom', 'bathroom', 'toilet', 'elevator', 'stairs', 'cafe', 'food', 'coffee', 'parking', 'bus', 'bike', 'transit', 'water'].includes(tok)
+  );
 
-  const scoredEntries: { entry: SearchEntry; rank: number; cleanRoom: string; cleanBuilding: string }[] = [];
+  const scoredEntries: {
+    entry: SearchEntry;
+    rank: number;
+    sameFloor: number;
+    sameBuilding: number;
+    distMeters: number;
+  }[] = [];
 
   for (const entry of entries) {
-    const cleanRoom = entry.cleanRoom || cleanString(entry.roomName);
-    const cleanBuilding = entry.cleanBuilding || cleanString(entry.buildingName);
-    const cleanCombined = entry.cleanCombined || cleanString(`${entry.roomName} ${entry.buildingName} ${entry.floorName || ''}`);
+    const cleanRoom = entry.cleanRoom;
+    const cleanBuilding = entry.cleanBuilding;
+    const cleanCombined = entry.cleanCombined;
+    const entryTokens = entry.searchTokens || [];
 
-    let rank = -1;
+    // Multi-token check: EVERY token group must match somewhere in this entry (exact, substring, or 1-edit typo)
+    let allTokensMatch = true;
+    for (const synGroup of expandedTokenGroups) {
+      const groupMatched = synGroup.some((variant) => {
+        if (
+          cleanCombined.includes(variant) ||
+          entry.searchText.includes(variant)
+        ) {
+          return true;
+        }
+        if (variant.length >= 4) {
+          return entryTokens.some((et) => isWithinOneEdit(variant, et));
+        }
+        return false;
+      });
 
-    // Check exact room name match
+      if (!groupMatched) {
+        allTokensMatch = false;
+        break;
+      }
+    }
+
+    if (!allTokensMatch) continue;
+
+    // Assign relevance rank (lower = better)
+    let rank = 5;
+    const primaryVariants = expandedTokenGroups[0] || [cleanQuery];
+
     if (cleanRoom === cleanQuery) {
       rank = 0;
-    }
-    // Room name prefix match (e.g. "c1001" starts with "c")
-    else if (cleanRoom.startsWith(cleanQuery)) {
+    } else if (cleanRoom.startsWith(cleanQuery)) {
       rank = 1;
-    }
-    // Any target term clean room prefix
-    else if (cleanTargetTerms.some((ct) => cleanRoom.startsWith(ct))) {
+    } else if (primaryVariants.some((v) => cleanRoom.startsWith(v))) {
       rank = 1;
-    }
-    // Room name contains cleanQuery
-    else if (cleanRoom.includes(cleanQuery) || cleanTargetTerms.some((ct) => cleanRoom.includes(ct))) {
+    } else if (cleanRoom.includes(cleanQuery) || primaryVariants.some((v) => cleanRoom.includes(v))) {
       rank = 2;
-    }
-    // Building name starts with cleanQuery (e.g. "cbuilding" starts with "c")
-    else if (cleanBuilding.startsWith(cleanQuery) || cleanTargetTerms.some((ct) => cleanBuilding.startsWith(ct))) {
+    } else if (cleanBuilding === cleanQuery || cleanBuilding.startsWith(cleanQuery)) {
       rank = 3;
-    }
-    // Building name contains cleanQuery
-    else if (cleanBuilding.includes(cleanQuery) || cleanTargetTerms.some((ct) => cleanBuilding.includes(ct))) {
+    } else if (cleanCombined.includes(cleanQuery)) {
       rank = 4;
-    }
-    // Combined room+building+floor contains cleanQuery
-    else if (cleanCombined.includes(cleanQuery) || cleanTargetTerms.some((ct) => cleanCombined.includes(ct))) {
+    } else {
       rank = 5;
     }
-    // For longer queries (>2 chars) or synonym queries, check entry.searchText
-    else if (
-      (cleanQuery.length > 2 || targetTerms.length > 1) &&
-      targetTerms.some((term) => entry.searchText.includes(term))
-    ) {
-      rank = 6;
+
+    const sameFloor = refFloorId && entry.floorId === refFloorId ? 0 : 1;
+    const sameBuilding = refBuildingId && entry.buildingId === refBuildingId ? 0 : 1;
+
+    let distMeters = 999999;
+    if (refCoords && typeof entry.lat === 'number' && typeof entry.lon === 'number') {
+      const R = 6371000;
+      const dLat = ((entry.lat - refCoords.lat) * Math.PI) / 180;
+      const dLon = ((entry.lon - refCoords.lon) * Math.PI) / 180;
+      const cosLat = Math.cos(((entry.lat + refCoords.lat) * 0.5 * Math.PI) / 180);
+      const x = dLon * cosLat * R;
+      const y = dLat * R;
+      distMeters = Math.round(Math.sqrt(x * x + y * y));
     }
 
-    if (rank !== -1) {
-      scoredEntries.push({ entry, rank, cleanRoom, cleanBuilding });
-    }
+    scoredEntries.push({
+      entry,
+      rank,
+      sameFloor,
+      sameBuilding,
+      distMeters,
+    });
   }
 
-  // Sort matched entries by rank ascending, then by cleanRoom & cleanBuilding ignoring space and other characters
   scoredEntries.sort((a, b) => {
-    if (a.rank !== b.rank) {
-      return a.rank - b.rank;
+    // For generic amenity queries ("Washroom", "Elevator"), prioritize same floor/building & physical closeness!
+    if (isAmenityQuery) {
+      if (a.sameBuilding !== b.sameBuilding) return a.sameBuilding - b.sameBuilding;
+      if (a.sameFloor !== b.sameFloor) return a.sameFloor - b.sameFloor;
+      if (a.distMeters !== b.distMeters) return a.distMeters - b.distMeters;
     }
 
-    const roomComp = a.cleanRoom.localeCompare(b.cleanRoom, undefined, {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.sameBuilding !== b.sameBuilding) return a.sameBuilding - b.sameBuilding;
+    if (a.distMeters !== b.distMeters && (a.distMeters < 999999 || b.distMeters < 999999)) {
+      return a.distMeters - b.distMeters;
+    }
+
+    const roomComp = a.entry.cleanRoom.localeCompare(b.entry.cleanRoom, undefined, {
       numeric: true,
       sensitivity: 'base',
     });
     if (roomComp !== 0) return roomComp;
 
-    return a.cleanBuilding.localeCompare(b.cleanBuilding, undefined, {
+    return a.entry.cleanBuilding.localeCompare(b.entry.cleanBuilding, undefined, {
       numeric: true,
       sensitivity: 'base',
     });
@@ -162,6 +312,56 @@ export function filterAndSortSearchEntries(
 }
 
 let currentDirectionsRequestId = 0;
+
+function getLocationIdentifier(item: any): string {
+  if (!item) return '';
+  return String(
+    item.name || item.displayName || item.title || item.externalId || item.id || ''
+  ).trim();
+}
+
+function getRouteCacheKey(origin: any, dest: any, accessible: boolean): string {
+  const oId = origin?.id || getLocationIdentifier(origin);
+  const dId = dest?.id || getLocationIdentifier(dest);
+  return `${oId}::${dId}::${accessible ? '1' : '0'}`;
+}
+
+function syncBrowserUrl(params: {
+  mode: 'none' | 'details' | 'setup' | 'navigating';
+  selectedLocation?: any;
+  originLocation?: any;
+  destinationLocation?: any;
+  isAccessiblePath?: boolean;
+}) {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    ['location', 'from', 'to', 'origin', 'destination', 'accessible'].forEach((k) =>
+      url.searchParams.delete(k)
+    );
+
+    if (params.mode === 'details' && params.selectedLocation) {
+      const locId = getLocationIdentifier(params.selectedLocation);
+      if (locId) url.searchParams.set('location', locId);
+    } else if (
+      (params.mode === 'setup' || params.mode === 'navigating') &&
+      params.originLocation &&
+      params.destinationLocation
+    ) {
+      const fromId = getLocationIdentifier(params.originLocation);
+      const toId = getLocationIdentifier(params.destinationLocation);
+      if (fromId && toId) {
+        url.searchParams.set('from', fromId);
+        url.searchParams.set('to', toId);
+        if (params.isAccessiblePath) {
+          url.searchParams.set('accessible', '1');
+        }
+      }
+    }
+
+    window.history.replaceState({}, '', url.toString());
+  } catch (e) { }
+}
 
 export function resolveDirectionCandidates(item: any): any[] {
   if (!item) return [];
@@ -198,33 +398,25 @@ export function resolveDirectionCandidates(item: any): any[] {
   return candidates;
 }
 
-export function getCoordLatLon(target: any): { latitude: number; longitude: number } | null {
-  if (!target) return null;
-  if (typeof target.latitude === 'number' && typeof target.longitude === 'number') {
-    return { latitude: target.latitude, longitude: target.longitude };
+const RECENT_SEARCHES_KEY = 'fanshawe_recent_searches_v1';
+
+function loadRecentSearches(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string').slice(0, 5) : [];
+  } catch {
+    return [];
   }
-  if (target.center && typeof target.center.latitude === 'number') {
-    return { latitude: target.center.latitude, longitude: target.center.longitude };
-  }
-  const markerT = getMarkerTarget(target);
-  if (markerT && typeof markerT.latitude === 'number') {
-    return { latitude: markerT.latitude, longitude: markerT.longitude };
-  }
-  return null;
 }
 
-export function calculateBearingAngle(
-  start: { latitude: number; longitude: number },
-  end: { latitude: number; longitude: number }
-): number {
-  const lat1 = (start.latitude * Math.PI) / 180;
-  const lat2 = (end.latitude * Math.PI) / 180;
-  const dLon = ((end.longitude - start.longitude) * Math.PI) / 180;
-
-  const y = Math.sin(dLon) * Math.cos(lat2);
-  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
-  const brng = (Math.atan2(y, x) * 180) / Math.PI;
-  return (brng + 360) % 360;
+function saveRecentSearches(list: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(list.slice(0, 5)));
+  } catch { }
 }
 
 interface MapState {
@@ -235,6 +427,8 @@ interface MapState {
   selectedBuildingId: string;
   selectedFloorId: string;
   searchQuery: string;
+  activeCategoryFilter: string | null;
+  recentSearches: string[];
   searchItems: SearchEntry[];
   searchResults: any[];
   isSearchFocused: boolean;
@@ -243,14 +437,22 @@ interface MapState {
   error: string | null;
   zoomLevel: number;
   isDetailZoom: boolean;
+  cameraBearing: number;
 
   // Selected location & Directions state
   selectedLocation: any | null;
   originLocation: any | null;
   destinationLocation: any | null;
+  kioskLocation: any | null;
+  mapPickTarget: 'origin' | 'destination' | null;
+  toastMessage: string | null;
   directionsMode: 'none' | 'details' | 'setup' | 'navigating';
   isAccessiblePath: boolean;
+  isHeadingAligned: boolean;
+  isCalculatingDirections: boolean;
+  lastCalculatedRouteKey: string | null;
   activeDirections: any | null;
+  activeRouteSummary: RouteSummary | null;
   activeStepIndex: number;
 
   // QR Code Modal State
@@ -262,19 +464,31 @@ interface MapState {
   setBuilding: (buildingId: string) => void;
   setFloor: (floorId: string) => void;
   setSearchQuery: (query: string) => void;
+  toggleCategoryFilter: (query: string) => void;
+  clearRecentSearches: () => void;
   setSearchFocused: (focused: boolean) => void;
-  selectSearchResult: (item: any) => void;
+  selectSearchResult: (item: any, clickCoordinate?: any, labelOverride?: string) => void;
   toggleCollapsed: () => void;
   setLoading: (isLoading: boolean) => void;
   setError: (error: string | null) => void;
   syncFromMapView: (currentFloor: Floor) => void;
   setZoomLevel: (zoom: number) => void;
+  setCameraBearing: (bearing: number) => void;
+  resetNorth: () => void;
 
   setSelectedLocation: (item: any | null) => void;
   setOriginLocation: (item: any | null) => void;
   setDestinationLocation: (item: any | null) => void;
+  setStartFromHere: (item: any) => void;
+  findNearestAmenity: (keyword: string) => void;
+  setMapPickTarget: (target: 'origin' | 'destination' | null) => void;
+  handleMapRoomPick: (item: any) => void;
+  locateUserOnCampus: () => void;
+  resetToKioskHome: () => void;
+  showToast: (msg: string | null) => void;
   setDirectionsMode: (mode: 'none' | 'details' | 'setup' | 'navigating') => void;
   setIsAccessiblePath: (accessible: boolean) => void;
+  toggleHeadingAligned: () => void;
   setActiveStepIndex: (index: number) => void;
   swapOriginAndDestination: () => void;
   calculateDirections: () => Promise<void>;
@@ -292,6 +506,8 @@ export const useMapStore = create<MapState>((set, get) => ({
   selectedBuildingId: '',
   selectedFloorId: '',
   searchQuery: '',
+  activeCategoryFilter: null,
+  recentSearches: loadRecentSearches(),
   searchItems: [],
   searchResults: [],
   isSearchFocused: false,
@@ -300,13 +516,21 @@ export const useMapStore = create<MapState>((set, get) => ({
   error: null,
   zoomLevel: 17,
   isDetailZoom: false,
+  cameraBearing: 0,
 
   selectedLocation: null,
   originLocation: null,
   destinationLocation: null,
+  kioskLocation: null,
+  mapPickTarget: null,
+  toastMessage: null,
   directionsMode: 'none',
   isAccessiblePath: false,
+  isHeadingAligned: true,
+  isCalculatingDirections: false,
+  lastCalculatedRouteKey: null,
   activeDirections: null,
+  activeRouteSummary: null,
   activeStepIndex: 0,
 
   qrModalUrl: null,
@@ -342,29 +566,58 @@ export const useMapStore = create<MapState>((set, get) => ({
         item.location?.floor ||
         (Array.isArray(item.locations) && item.locations[0]?.floor);
       const floorName = floor?.name || '';
+      const floorId = floor?.id || '';
       const buildingName = floor?.floorStack?.name || '';
+      const buildingId = floor?.floorStack?.id || '';
+      const coords = extractLatLon(item);
       const catNames = Array.isArray(item.categories)
         ? item.categories
-            .map((c: any) => (typeof c === 'string' ? c : c.name || '').toLowerCase())
-            .join(' ')
+          .map((c: any) => (typeof c === 'string' ? c : c.name || '').toLowerCase())
+          .join(' ')
         : (item.category?.name || item.category || '').toString().toLowerCase();
+
+      // Add helpful campus-specific aliases for well-known Fanshawe hubs
+      let campusAliases = '';
+      const upperBldg = buildingName.toUpperCase();
+      if (upperBldg.includes('STUDENT') || /\bSC\b/.test(upperBldg)) {
+        campusAliases += ' sub student centre union forwell oasis fsu';
+      } else if (/\bL\b/.test(upperBldg)) {
+        campusAliases += ' library learning commons media';
+      } else if (/\bJ\b/.test(upperBldg)) {
+        campusAliases += ' wellness fitness gym recreation';
+      } else if (/\bE\b/.test(upperBldg)) {
+        campusAliases += ' registrar admissions advising fees';
+      }
 
       const cleanRoom = cleanString(roomName);
       const cleanBuilding = cleanString(buildingName);
       const cleanFloor = cleanString(floorName);
       const cleanCombined = cleanString(`${roomName} ${buildingName} ${floorName}`);
+      const fullSearchText = `${roomName} ${desc} ${catNames} ${floorName} ${buildingName} ${campusAliases}`.toLowerCase();
+      const searchTokens = Array.from(
+        new Set(
+          fullSearchText
+            .split(/[^a-z0-9]+/)
+            .filter((tok) => tok.length >= 2)
+        )
+      );
 
       return {
         item,
         roomName,
         buildingName,
+        buildingId,
         floorName,
+        floorId,
+        lat: coords?.lat,
+        lon: coords?.lon,
         catNames,
         cleanRoom,
         cleanBuilding,
         cleanFloor,
         cleanCombined,
-        searchText: `${roomName} ${desc} ${catNames} ${floorName} ${buildingName}`.toLowerCase(),
+        searchText: fullSearchText,
+        searchTokens,
       };
     });
 
@@ -404,7 +657,7 @@ export const useMapStore = create<MapState>((set, get) => ({
       groundFloor = mapView.currentFloor;
     }
 
-    if (groundFloor) {
+    if (groundFloor && mapView.currentFloor?.id !== groundFloor.id) {
       try {
         mapView.setFloor(groundFloor);
       } catch (e) {
@@ -437,11 +690,17 @@ export const useMapStore = create<MapState>((set, get) => ({
         const fromParam = urlParams.get('from') || urlParams.get('origin');
         const toParam = urlParams.get('to') || urlParams.get('destination');
         const targetParam = urlParams.get('location');
+        const kioskParam = urlParams.get('kiosk');
+        const accessibleParam = urlParams.get('accessible');
+        const initialAccessible =
+          accessibleParam === '1' || accessibleParam?.toLowerCase() === 'true';
 
         const searchItems = get().searchItems;
         const findMatchingItem = (param: string) => {
           const cleanTarget = param.trim().toLowerCase();
-          const matchedEntry = searchItems.find((e) => {
+          const cleanAlphaNum = cleanString(cleanTarget);
+          // Prefer exact match first, then substring match
+          const exactEntry = searchItems.find((e) => {
             const item = e.item;
             return (
               (item.name && String(item.name).toLowerCase() === cleanTarget) ||
@@ -449,32 +708,51 @@ export const useMapStore = create<MapState>((set, get) => ({
               (item.externalId && String(item.externalId).toLowerCase() === cleanTarget) ||
               (item.id && String(item.id).toLowerCase() === cleanTarget) ||
               (e.roomName && String(e.roomName).toLowerCase() === cleanTarget) ||
-              e.searchText.includes(cleanTarget)
+              (cleanAlphaNum && e.cleanRoom === cleanAlphaNum)
             );
           });
-          return matchedEntry ? matchedEntry.item : null;
+          if (exactEntry) return exactEntry.item;
+
+          const fallbackEntry = searchItems.find((e) => e.searchText.includes(cleanTarget));
+          return fallbackEntry ? fallbackEntry.item : null;
         };
+
+        if (kioskParam) {
+          const kioskItem = findMatchingItem(kioskParam);
+          if (kioskItem) {
+            set({ kioskLocation: kioskItem, originLocation: kioskItem });
+            showYouAreHereMarker(mapView, kioskItem, 'You Are Here');
+          }
+        }
+
+        if (initialAccessible) {
+          set({ isAccessiblePath: true });
+        }
 
         if (fromParam && toParam) {
           const originItem = findMatchingItem(fromParam);
           const destItem = findMatchingItem(toParam);
           if (originItem && destItem) {
             setTimeout(() => {
-              get().setOriginLocation(originItem);
-              get().setDestinationLocation(destItem);
-              get().setDirectionsMode('navigating');
+              set({
+                originLocation: originItem,
+                destinationLocation: destItem,
+                selectedLocation: destItem,
+                isAccessiblePath: initialAccessible,
+                directionsMode: 'navigating',
+              });
               get().calculateDirections();
-            }, 350);
+            }, 200);
           }
         } else if (targetParam) {
           const matchedItem = findMatchingItem(targetParam);
           if (matchedItem) {
             setTimeout(() => {
               get().selectSearchResult(matchedItem);
-            }, 350);
+            }, 200);
           }
         }
-      } catch (e) {}
+      } catch (e) { }
     }
   },
 
@@ -486,7 +764,7 @@ export const useMapStore = create<MapState>((set, get) => ({
     if (!floorStack) return;
 
     const floors = [...floorStack.floors].sort((a, b) => b.elevation - a.elevation);
-    
+
     // Find Ground floor (elevation === 0 or name contains 'ground')
     const targetFloor =
       floors.find(
@@ -552,18 +830,85 @@ export const useMapStore = create<MapState>((set, get) => ({
   },
 
   setSearchQuery: (query: string) => {
-    const { searchItems, selectedBuildingId, mapView } = get();
+    const {
+      searchItems,
+      selectedBuildingId,
+      selectedFloorId,
+      kioskLocation,
+      originLocation,
+      selectedLocation,
+      mapView,
+    } = get();
     if (!query.trim()) {
       clearSearchLocationMarker(mapView);
+      highlightCategorySpaces(mapView, []);
     }
-    const filteredEntries = filterAndSortSearchEntries(searchItems, query, selectedBuildingId);
+    const refItem = kioskLocation || selectedLocation || originLocation;
+    const filteredEntries = filterAndSortSearchEntries(searchItems, query, selectedBuildingId, {
+      referenceItem: refItem,
+      selectedFloorId,
+    });
     set({
       searchQuery: query,
+      activeCategoryFilter: query.trim() ? get().activeCategoryFilter : null,
       searchResults: filteredEntries.map((e) => e.item),
     });
   },
 
-  selectSearchResult: (item: any) => {
+  toggleCategoryFilter: (categoryQuery: string) => {
+    const {
+      activeCategoryFilter,
+      searchItems,
+      selectedBuildingId,
+      selectedFloorId,
+      kioskLocation,
+      originLocation,
+      selectedLocation,
+      mapView,
+    } = get();
+    const isDeactivating =
+      activeCategoryFilter?.toLowerCase() === categoryQuery.toLowerCase();
+
+    if (isDeactivating) {
+      highlightCategorySpaces(mapView, []);
+      const resetEntries = filterAndSortSearchEntries(searchItems, '', selectedBuildingId);
+      set({
+        activeCategoryFilter: null,
+        searchQuery: '',
+        isSearchFocused: false,
+        searchResults: resetEntries.map((e) => e.item),
+      });
+      return;
+    }
+
+    const refItem = kioskLocation || selectedLocation || originLocation;
+    const matchedEntries = filterAndSortSearchEntries(
+      searchItems,
+      categoryQuery,
+      selectedBuildingId,
+      { referenceItem: refItem, selectedFloorId }
+    );
+
+    // Highlight matching spaces on the map for immediate visual wayfinding
+    const matchedSpaces = matchedEntries
+      .map((e) => e.item?.space || e.item?.spaces?.[0] || e.item)
+      .filter((sp) => sp && sp.id && sp.floor);
+    highlightCategorySpaces(mapView, matchedSpaces);
+
+    set({
+      activeCategoryFilter: categoryQuery,
+      searchQuery: categoryQuery,
+      isSearchFocused: true,
+      searchResults: matchedEntries.map((e) => e.item),
+    });
+  },
+
+  clearRecentSearches: () => {
+    saveRecentSearches([]);
+    set({ recentSearches: [] });
+  },
+
+  selectSearchResult: (item: any, clickCoordinate?: any, labelOverride?: string) => {
     const { mapView, floorStacks, setBuilding, setFloor, searchItems } = get();
     if (!mapView) return;
 
@@ -583,53 +928,71 @@ export const useMapStore = create<MapState>((set, get) => ({
       setFloor(floor.id);
     }
 
-    // Show popup marker on exact location
-    showSearchLocationMarker(mapView, item);
+    // Highlight space polygon and show popup marker on exact clicked coordinate (or location center)
+    highlightCategorySpaces(mapView, []);
+    highlightSelectedSpace(mapView, item);
+    showSearchLocationMarker(mapView, item, clickCoordinate, labelOverride);
 
     try {
       const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
       const focusOptions = {
-        minZoomLevel: 16.8,
-        maxZoomLevel: 17.5,
+        minZoomLevel: 17.2,
+        maxZoomLevel: 18.8,
         pitch: 0,
         padding: { top: 90, right: 90, bottom: 90, left: isDesktop ? 480 : 50 },
         duration: 500,
       };
-      const focusTarget = getMarkerTarget(item);
+      const focusTarget = clickCoordinate || getMarkerTarget(item);
       mapView.Camera.focusOn(focusTarget || item, focusOptions as any);
     } catch (e) {
       console.warn('Could not focus camera on selected search result:', e);
     }
 
-    // Find default origin (e.g. C116 or first item not equal to destination)
-    const existingOrigin = get().originLocation;
-    let origin = existingOrigin;
-    if (!origin || (origin.id && origin.id === item.id)) {
-      const defaultEntry = searchItems.find(
-        (e) => (e.item.name || '').toUpperCase().includes('C116') || e.item.id !== item.id
-      );
-      if (defaultEntry) {
-        origin = defaultEntry.item;
-      }
-    }
+    // Keep starting point empty (unless in Kiosk mode) so Directions prompts the user for their starting location
+    const { kioskLocation } = get();
+    const initialOrigin =
+      kioskLocation && kioskLocation.id !== item.id ? kioskLocation : null;
 
-    // Update browser URL query param for deep linking
-    const locationId =
-      item.name || item.displayName || item.title || item.externalId || item.id;
-    if (typeof window !== 'undefined' && locationId) {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.set('location', locationId);
-        window.history.replaceState({}, '', url.toString());
-      } catch (e) {}
+    // Clear any previously drawn route when inspecting a newly searched location
+    try {
+      clearStepMarker(mapView);
+      clearRouteWaypointMarkers(mapView);
+      clearHighlightedStepOnPath(mapView);
+      mapView.Navigation.clear();
+    } catch (e) { }
+
+    syncBrowserUrl({
+      mode: 'details',
+      selectedLocation: item,
+    });
+
+    const displayTitle =
+      (labelOverride && labelOverride.trim()) ||
+      item.name ||
+      item.displayName ||
+      item.title ||
+      item.externalId ||
+      '';
+    let nextRecents = get().recentSearches;
+    if (displayTitle) {
+      nextRecents = [
+        displayTitle,
+        ...nextRecents.filter((r) => r.toLowerCase() !== displayTitle.toLowerCase()),
+      ].slice(0, 5);
+      saveRecentSearches(nextRecents);
     }
 
     set({
-      searchQuery: item.name || item.displayName || item.title || item.externalId || '',
+      searchQuery: displayTitle,
+      activeCategoryFilter: null,
+      recentSearches: nextRecents,
       isSearchFocused: false,
       selectedLocation: item,
       destinationLocation: item,
-      originLocation: origin,
+      originLocation: initialOrigin,
+      activeDirections: null,
+      activeRouteSummary: null,
+      lastCalculatedRouteKey: null,
       directionsMode: 'details',
     });
   },
@@ -665,96 +1028,321 @@ export const useMapStore = create<MapState>((set, get) => ({
     if (Math.abs(currentZoom - zoom) < 0.25) return;
     set({
       zoomLevel: zoom,
-      isDetailZoom: zoom >= 18.5,
+      isDetailZoom: zoom >= 18.4,
     });
   },
 
+  setCameraBearing: (bearing: number) => {
+    const prev = get().cameraBearing;
+    if (Math.abs(prev - bearing) < 2) return;
+    set({ cameraBearing: bearing });
+  },
+
+  resetNorth: () => {
+    const { mapView } = get();
+    if (!mapView) return;
+    try {
+      mapView.Camera.animateTo(
+        { bearing: 0, pitch: 0 },
+        { duration: 350 }
+      );
+      set({ cameraBearing: 0 });
+    } catch (e) { }
+  },
+
   setSelectedLocation: (item: any | null) => set({ selectedLocation: item }),
+  showToast: (msg: string | null) => {
+    set({ toastMessage: msg });
+    if (msg) {
+      setTimeout(() => {
+        if (get().toastMessage === msg) {
+          set({ toastMessage: null });
+        }
+      }, 3800);
+    }
+  },
+  setStartFromHere: (item: any) => {
+    if (!item) return;
+    const { mapView } = get();
+    if (mapView) {
+      try {
+        clearStepMarker(mapView);
+        clearHighlightedStepOnPath(mapView);
+        mapView.Navigation.clear();
+      } catch (e) { }
+    }
+    set({
+      originLocation: item,
+      destinationLocation: null,
+      activeDirections: null,
+      activeRouteSummary: null,
+      directionsMode: 'setup',
+      lastCalculatedRouteKey: null,
+    });
+    syncBrowserUrl({
+      mode: 'setup',
+      originLocation: item,
+      destinationLocation: null,
+      isAccessiblePath: get().isAccessiblePath,
+    });
+  },
+  findNearestAmenity: (keyword: string) => {
+    const {
+      searchItems,
+      selectedLocation,
+      kioskLocation,
+      originLocation,
+      selectedBuildingId,
+      selectedFloorId,
+    } = get();
+    const refItem = selectedLocation || kioskLocation || originLocation;
+    const matches = filterAndSortSearchEntries(searchItems, keyword, selectedBuildingId, {
+      referenceItem: refItem,
+      selectedFloorId,
+    });
+    const nearest = matches.find((m) => !refItem || m.item.id !== refItem.id) || matches[0];
+    if (!nearest) {
+      get().showToast(`No nearby ${keyword.toLowerCase()} found`);
+      return;
+    }
+    if (refItem) {
+      set({
+        originLocation: refItem,
+        destinationLocation: nearest.item,
+        selectedLocation: nearest.item,
+        directionsMode: 'setup',
+        lastCalculatedRouteKey: null,
+      });
+      syncBrowserUrl({
+        mode: 'setup',
+        originLocation: refItem,
+        destinationLocation: nearest.item,
+        isAccessiblePath: get().isAccessiblePath,
+      });
+      get().calculateDirections();
+    } else {
+      get().selectSearchResult(nearest.item);
+    }
+  },
+  setMapPickTarget: (target: 'origin' | 'destination' | null) => {
+    set({ mapPickTarget: target });
+  },
+  handleMapRoomPick: (item: any) => {
+    const { mapPickTarget } = get();
+    if (!mapPickTarget || !item) return;
+    set({ mapPickTarget: null });
+    if (mapPickTarget === 'origin') {
+      get().setOriginLocation(item);
+      get().showToast(`Start set to ${item.name || 'selected room'}`);
+    } else {
+      get().setDestinationLocation(item);
+      get().showToast(`Destination set to ${item.name || 'selected room'}`);
+    }
+  },
+  locateUserOnCampus: () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      get().showToast('Geolocation is not supported by your browser');
+      return;
+    }
+    get().showToast('Locating you on campus...');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { latitude, longitude } = pos.coords;
+        const { searchItems, mapView } = get();
+        let closestEntry: SearchEntry | null = null;
+        let minDist = Infinity;
+
+        for (const entry of searchItems) {
+          if (typeof entry.lat === 'number' && typeof entry.lon === 'number') {
+            const R = 6371000;
+            const dLat = ((entry.lat - latitude) * Math.PI) / 180;
+            const dLon = ((entry.lon - longitude) * Math.PI) / 180;
+            const cosLat = Math.cos(((entry.lat + latitude) * 0.5 * Math.PI) / 180);
+            const dist = Math.sqrt((dLon * cosLat * R) ** 2 + (dLat * R) ** 2);
+            if (dist < minDist) {
+              minDist = dist;
+              closestEntry = entry;
+            }
+          }
+        }
+
+        if (!closestEntry || minDist > 1800) {
+          get().showToast('You appear to be outside Fanshawe Campus (~1.8 km radius)');
+          return;
+        }
+
+        showYouAreHereMarker(mapView, closestEntry.item, 'You Are Here');
+        if (closestEntry.buildingId) {
+          get().setBuilding(closestEntry.buildingId);
+        }
+        if (closestEntry.floorId) {
+          get().setFloor(closestEntry.floorId);
+        }
+        set({ originLocation: closestEntry.item, lastCalculatedRouteKey: null });
+        get().showToast(`Set starting point near ${closestEntry.roomName}`);
+        if (get().destinationLocation && get().directionsMode !== 'none') {
+          get().calculateDirections();
+        }
+      },
+      () => {
+        get().showToast('Location access denied — select a starting room manually');
+      },
+      { enableHighAccuracy: true, timeout: 7000 }
+    );
+  },
+  resetToKioskHome: () => {
+    const { kioskLocation, mapView } = get();
+    get().closeLocationPanel();
+    set({
+      searchQuery: '',
+      activeCategoryFilter: null,
+      isSearchFocused: false,
+      isCollapsed: false,
+      mapPickTarget: null,
+      qrModalUrl: null,
+    });
+    if (kioskLocation && mapView) {
+      showYouAreHereMarker(mapView, kioskLocation, 'You Are Here');
+      const floor = extractFloorFromItem(kioskLocation);
+      if (floor?.floorStack?.id) {
+        get().setBuilding(floor.floorStack.id);
+      }
+      if (floor?.id) {
+        get().setFloor(floor.id);
+      }
+    }
+  },
   setOriginLocation: (item: any | null) => {
-    set({ originLocation: item });
+    const { destinationLocation, isAccessiblePath, directionsMode } = get();
+    set({ originLocation: item, lastCalculatedRouteKey: null });
+    syncBrowserUrl({
+      mode: directionsMode,
+      originLocation: item,
+      destinationLocation,
+      isAccessiblePath,
+    });
     get().calculateDirections();
   },
   setDestinationLocation: (item: any | null) => {
-    set({ destinationLocation: item });
+    const { originLocation, isAccessiblePath, directionsMode } = get();
+    set({ destinationLocation: item, selectedLocation: item, lastCalculatedRouteKey: null });
+    syncBrowserUrl({
+      mode: directionsMode,
+      originLocation,
+      destinationLocation: item,
+      isAccessiblePath,
+    });
     get().calculateDirections();
   },
   setDirectionsMode: (mode: 'none' | 'details' | 'setup' | 'navigating') => {
+    const {
+      originLocation,
+      destinationLocation,
+      selectedLocation,
+      isAccessiblePath,
+      activeDirections,
+      lastCalculatedRouteKey,
+    } = get();
     set({ directionsMode: mode });
+    syncBrowserUrl({
+      mode,
+      selectedLocation,
+      originLocation,
+      destinationLocation,
+      isAccessiblePath,
+    });
     if (mode === 'setup' || mode === 'navigating') {
+      const currentKey =
+        originLocation && destinationLocation
+          ? getRouteCacheKey(originLocation, destinationLocation, isAccessiblePath)
+          : null;
+      if (mode === 'navigating' && activeDirections && currentKey && currentKey === lastCalculatedRouteKey) {
+        // Already calculated for this exact origin/destination/accessibility; focus step 0 directly!
+        get().setActiveStepIndex(0);
+        return;
+      }
       get().calculateDirections();
     }
   },
   setIsAccessiblePath: (accessible: boolean) => {
-    set({ isAccessiblePath: accessible });
+    const { originLocation, destinationLocation, directionsMode } = get();
+    set({ isAccessiblePath: accessible, lastCalculatedRouteKey: null });
+    syncBrowserUrl({
+      mode: directionsMode,
+      originLocation,
+      destinationLocation,
+      isAccessiblePath: accessible,
+    });
     get().calculateDirections();
   },
+  toggleHeadingAligned: () => {
+    const { isHeadingAligned, directionsMode, activeStepIndex, mapView } = get();
+    const nextAligned = !isHeadingAligned;
+    set({ isHeadingAligned: nextAligned });
+    if (directionsMode === 'navigating') {
+      if (nextAligned) {
+        get().setActiveStepIndex(activeStepIndex);
+      } else if (mapView) {
+        try {
+          mapView.Camera.animateTo(
+            { bearing: 0, pitch: 0 },
+            { duration: 350 }
+          );
+          set({ cameraBearing: 0 });
+        } catch (e) { }
+      }
+    }
+  },
   setActiveStepIndex: (index: number) => {
-    const { mapView, activeDirections, originLocation, destinationLocation, floorStacks } = get();
-    set({ activeStepIndex: index });
+    const {
+      mapView,
+      mapData,
+      activeDirections,
+      activeRouteSummary,
+      originLocation,
+      destinationLocation,
+      floorStacks,
+      directionsMode,
+      isHeadingAligned,
+    } = get();
+
+    const allSteps = activeRouteSummary?.steps || [];
+    const clampedIndex =
+      allSteps.length > 0 ? Math.max(0, Math.min(allSteps.length - 1, index)) : index;
+    set({ activeStepIndex: clampedIndex });
 
     if (!mapView) return;
 
-    // Clear old step marker
     clearStepMarker(mapView);
 
-    const inst = activeDirections?.instructions?.[index] as any;
-    const isFirstStep = index === 0;
-    const isLastStep = activeDirections?.instructions
-      ? index === activeDirections.instructions.length - 1
-      : false;
+    const parsedStep = allSteps[clampedIndex];
+    const isFirstStep = clampedIndex === 0;
+    const isLastStep = allSteps.length > 0 ? clampedIndex === allSteps.length - 1 : false;
 
-    // Get origin/destination floor helper
-    const getFloorObj = (loc: any) =>
-      loc?.floor ||
-      loc?.location?.floor ||
-      (Array.isArray(loc?.locations) && loc?.locations[0]?.floor);
+    const targetFloor: Floor | undefined =
+      parsedStep?.floor ||
+      (isFirstStep
+        ? extractFloorFromItem(originLocation)
+        : isLastStep
+          ? extractFloorFromItem(destinationLocation)
+          : undefined);
 
-    // Determine target floor for this step
-    const targetFloor =
-      inst?.coordinate?.floor ||
-      inst?.action?.toFloor ||
-      inst?.action?.fromFloor ||
-      (isFirstStep ? getFloorObj(originLocation) : isLastStep ? getFloorObj(destinationLocation) : undefined);
-
-    // If step is on a different floor than current map floor, switch floor automatically!
-    if (targetFloor && targetFloor.id && mapView.currentFloor?.id !== targetFloor.id) {
+    if (targetFloor && targetFloor.id) {
       try {
-        mapView.setFloor(targetFloor);
-        try {
-          mapView.updateState(targetFloor, { visible: true });
-        } catch (e) {}
-
-        if (activeDirections) {
-          try {
-            mapView.Navigation.draw(activeDirections, {
-              setMapToDeparture: false,
-              setMapOnConnectionClick: true,
-              animatePathDrawing: false,
-              pathOptions: {
-                color: '#003BAF',
-                accentColor: '#ffffff',
-                displayArrowsOnPath: true,
-                animateArrowsOnPath: true,
-                showPulse: false,
-                width: 3.0,
-                __EXPERIMENTAL__CONNECTION_COLOR: '#003BAF',
-                __EXPERIMENTAL__CONNECTION_DASHED: false,
-              },
-              markerOptions: {
-                departureColor: '#003BAF',
-                destinationColor: '#DC2626',
-                animated: true,
-              },
-            });
-          } catch (e) {}
+        if (mapView.currentFloor?.id !== targetFloor.id) {
+          mapView.setFloor(targetFloor);
+        }
+        if (mapData) {
+          syncNavigationFloorAndPathVisibility(mapView, mapData, targetFloor, activeDirections);
         }
 
-        // Sync floor selection state
         const currentStack = targetFloor.floorStack;
-        const isBuildingInList = currentStack && floorStacks.some((fs) => fs.id === currentStack.id);
-        const floors = isBuildingInList && currentStack
-          ? [...currentStack.floors].sort((a, b) => b.elevation - a.elevation)
-          : [];
+        const isBuildingInList =
+          currentStack && floorStacks.some((fs) => fs.id === currentStack.id);
+        const floors =
+          isBuildingInList && currentStack
+            ? [...currentStack.floors].sort((a, b) => b.elevation - a.elevation)
+            : [];
 
         set({
           selectedBuildingId: isBuildingInList ? currentStack.id : get().selectedBuildingId,
@@ -766,100 +1354,124 @@ export const useMapStore = create<MapState>((set, get) => ({
       }
     }
 
-    // Get target coordinate or location for this step
-    const coord = inst?.coordinate || (isFirstStep ? originLocation : destinationLocation);
+    // 1. Draw bold animated overlay along the exact corridor stretch of this step
+    drawActiveStepSegmentOverlay(mapView, parsedStep, activeDirections);
 
-    // Calculate bearing angle to orient camera facing direction of travel
-    let cameraRotation: number | undefined = undefined;
-    const nextInst = activeDirections?.instructions?.[index + 1] as any;
-    const nextCoordObj = nextInst?.coordinate || (isLastStep ? undefined : getMarkerTarget(destinationLocation));
+    // 2. Render numbered waypoint circles (1, 2, 3...) along the map line on this floor
+    renderRouteWaypointMarkers(
+      mapView,
+      allSteps,
+      clampedIndex,
+      targetFloor?.id || mapView.currentFloor?.id,
+      (pickedStepIdx) => get().setActiveStepIndex(pickedStepIdx)
+    );
 
-    const startPos = getCoordLatLon(coord);
-    const endPos = getCoordLatLon(nextCoordObj);
-    if (startPos && endPos) {
-      cameraRotation = calculateBearingAngle(startPos, endPos);
-    }
+    // 3. Frame the full corridor segment of this step & optionally align bearing with walking direction
+    const coord =
+      parsedStep?.coordinate ||
+      (isFirstStep ? getMarkerTarget(originLocation) : getMarkerTarget(destinationLocation));
 
     if (coord) {
-      // Focus camera on active step segment in 2D top-down overview zoomed out 10%
-      try {
-        const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
-        const stepPadding = { top: 100, right: 100, bottom: 100, left: isDesktop ? 480 : 50 };
-        const targetsToFocus: any[] = [coord];
-        if (nextCoordObj) targetsToFocus.push(nextCoordObj);
+      const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
+      const isMobileNav = !isDesktop && directionsMode === 'navigating';
+      const stepPadding = isMobileNav
+        ? { top: 155, right: 36, bottom: 260, left: 36 }
+        : { top: 96, right: 90, bottom: 96, left: isDesktop ? 420 : 40 };
 
-        if (targetsToFocus.length > 1) {
-          mapView.Camera.focusOn(targetsToFocus, {
-            pitch: 0,
-            padding: stepPadding,
-            duration: 500,
-          } as any);
-        } else {
-          mapView.Camera.focusOn(coord, {
-            minZoomLevel: 16.8,
-            maxZoomLevel: 17.5,
-            pitch: 0,
-            padding: stepPadding,
-            duration: 500,
-          } as any);
+      const desiredBearing =
+        isHeadingAligned &&
+          directionsMode === 'navigating' &&
+          typeof parsedStep?.headingDegrees === 'number'
+          ? parsedStep.headingDegrees
+          : 0;
+
+      const focusTargets =
+        parsedStep?.pathCoordinates && parsedStep.pathCoordinates.length > 1
+          ? parsedStep.pathCoordinates
+          : coord;
+
+      try {
+        mapView.Camera.focusOn(focusTargets, {
+          minZoomLevel: 17.5,
+          maxZoomLevel: 19.3,
+          pitch: 0,
+          bearing: desiredBearing,
+          padding: stepPadding,
+          duration: 480,
+        } as any);
+        if (typeof desiredBearing === 'number') {
+          set({ cameraBearing: desiredBearing });
         }
       } catch (e) {
         try {
-          const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
           mapView.Camera.focusOn(coord, {
-            pitch: 0,
-            padding: { top: 90, right: 90, bottom: 90, left: isDesktop ? 480 : 50 },
-            duration: 450,
+            padding: stepPadding,
+            duration: 400,
           } as any);
-        } catch (err) {}
+        } catch (err) { }
       }
 
-      // Show step marker pin on map with floor tag options
-      const originName = originLocation?.name || 'Start';
-      const destName = destinationLocation?.name || 'Destination';
-      const floorTag = targetFloor?.name ? ` (${targetFloor.name})` : '';
-      const isConnection =
-        !!inst?.action?.connection ||
-        (inst?.action?.type || '').toLowerCase().includes('connection') ||
-        (inst?.action?.type || '').toLowerCase().includes('stairs') ||
-        (inst?.action?.type || '').toLowerCase().includes('elevator');
-      const isFloorChange =
-        isConnection ||
-        (inst?.action?.toFloor && inst?.action?.fromFloor && inst.action.toFloor.id !== inst.action.fromFloor.id);
-
       const stepText =
-        inst?.action?.text ||
-        inst?.instruction ||
-        (isFirstStep ? `Depart ${originName}${floorTag}` : `Arrive at ${destName}${floorTag}`);
+        parsedStep?.instruction ||
+        (isFirstStep
+          ? `Start at ${originLocation?.name || 'Origin'}`
+          : `Arrive at ${destinationLocation?.name || 'Destination'}`);
 
-      showStepMarker(mapView, coord, index, stepText, {
-        isFloorChange,
-        floorName: targetFloor?.name,
+      showStepMarker(mapView, coord, clampedIndex, stepText, {
+        isFloorChange: parsedStep?.isFloorChange,
+        isBuildingChange: parsedStep?.isBuildingChange,
+        verticalDirection: parsedStep?.verticalDirection,
+        connectionKind: parsedStep?.connectionKind,
+        floorName: parsedStep?.floorName || targetFloor?.name,
+        subtitle: parsedStep?.subtext,
       });
     }
   },
 
   swapOriginAndDestination: () => {
-    const { originLocation, destinationLocation, calculateDirections } = get();
+    const { originLocation, destinationLocation, isAccessiblePath, directionsMode, calculateDirections } = get();
+    const newOrigin = destinationLocation;
+    const newDest = originLocation;
     set({
-      originLocation: destinationLocation,
-      destinationLocation: originLocation,
-      selectedLocation: destinationLocation,
+      originLocation: newOrigin,
+      destinationLocation: newDest,
+      selectedLocation: newDest,
+      lastCalculatedRouteKey: null,
+    });
+    syncBrowserUrl({
+      mode: directionsMode,
+      originLocation: newOrigin,
+      destinationLocation: newDest,
+      isAccessiblePath,
     });
     calculateDirections();
   },
 
   calculateDirections: async () => {
-    const { mapView, originLocation, destinationLocation, isAccessiblePath, floorStacks } = get();
+    const {
+      mapView,
+      originLocation,
+      destinationLocation,
+      isAccessiblePath,
+      floorStacks,
+      activeDirections,
+      lastCalculatedRouteKey,
+    } = get();
     if (!mapView || !originLocation || !destinationLocation) return;
+
+    const routeKey = getRouteCacheKey(originLocation, destinationLocation, isAccessiblePath);
+    if (activeDirections && lastCalculatedRouteKey === routeKey) {
+      return;
+    }
 
     currentDirectionsRequestId++;
     const requestId = currentDirectionsRequestId;
+    set({ isCalculatingDirections: true });
 
     try {
       try {
         clearStepMarker(mapView);
-      } catch (e) {}
+      } catch (e) { }
 
       // Helper to find floor object from location item
       const getFloorObj = (loc: any) =>
@@ -882,7 +1494,7 @@ export const useMapStore = create<MapState>((set, get) => ({
             selectedFloorId: originFloor.id,
             floors: floors.length > 0 ? floors : get().floors,
           });
-        } catch (e) {}
+        } catch (e) { }
       }
 
       // Resolve all candidate targets to find the route with absolute minimum physical distance
@@ -897,7 +1509,7 @@ export const useMapStore = create<MapState>((set, get) => ({
         if (d && typeof d.distance === 'number') {
           bestDirections = d;
         }
-      } catch (e) {}
+      } catch (e) { }
 
       // 2. Evaluate candidate target pairs concurrently if primary call returned no route
       if (!bestDirections && (originCandidates.length > 1 || destCandidates.length > 1)) {
@@ -930,132 +1542,191 @@ export const useMapStore = create<MapState>((set, get) => ({
       if (requestId !== currentDirectionsRequestId) return;
 
       if (bestDirections) {
-        set({ activeDirections: bestDirections, activeStepIndex: 0 });
+        const summary = analyzeRoute(
+          bestDirections,
+          originLocation,
+          destinationLocation,
+          get().mapData
+        );
+        set({
+          activeDirections: bestDirections,
+          activeRouteSummary: summary,
+          activeStepIndex: 0,
+          isCalculatingDirections: false,
+          lastCalculatedRouteKey: routeKey,
+        });
         try {
-          // Clear previous drawings cleanly before drawing new route line
           try {
+            clearRouteWaypointMarkers(mapView);
+            clearHighlightedStepOnPath(mapView);
             mapView.Navigation.clear();
-          } catch (e) {}
+          } catch (e) { }
 
-          await mapView.Navigation.draw(bestDirections, {
-            setMapToDeparture: true,
-            setMapOnConnectionClick: true,
-            animatePathDrawing: true,
-            pathOptions: {
-              color: '#003BAF',
-              accentColor: '#ffffff',
-              displayArrowsOnPath: true,
-              animateArrowsOnPath: true,
-              showPulse: false,
-              width: 3.0,
-              __EXPERIMENTAL__CONNECTION_COLOR: '#003BAF',
-              __EXPERIMENTAL__CONNECTION_DASHED: false,
-            },
-            markerOptions: {
-              departureColor: '#003BAF',
-              destinationColor: '#DC2626',
-              animated: true,
-            },
-          });
+          await mapView.Navigation.draw(bestDirections, getNavigationDrawOptions(true));
 
           if (requestId !== currentDirectionsRequestId) return;
 
-          // Frame entire route from origin to destination on map in 2D top-down overview
-          const routeCoords: any[] = [];
-          if (bestDirections.instructions && Array.isArray(bestDirections.instructions)) {
-            bestDirections.instructions.forEach((inst: any) => {
-              if (inst.coordinate) routeCoords.push(inst.coordinate);
-            });
+          const activeFloor = originFloor || mapView.currentFloor || undefined;
+          const currentMapData = get().mapData;
+          if (currentMapData && activeFloor) {
+            syncNavigationFloorAndPathVisibility(
+              mapView,
+              currentMapData,
+              activeFloor,
+              bestDirections
+            );
           }
-          const origCoord = getMarkerTarget(originLocation) || originLocation;
-          const destCoord = getMarkerTarget(destinationLocation) || destinationLocation;
-          if (origCoord) routeCoords.unshift(origCoord);
-          if (destCoord) routeCoords.push(destCoord);
 
-          if (routeCoords.length > 0) {
-            const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
-            const routePadding = { top: 120, right: 120, bottom: 120, left: isDesktop ? 500 : 70 };
+          const isNavigatingNow = get().directionsMode === 'navigating';
 
-            try {
-              mapView.Camera.focusOn(routeCoords, {
-                pitch: 0,
-                padding: routePadding,
-                duration: 600,
-              } as any);
-            } catch (e) {
-              try {
-                if (origCoord) {
-                  mapView.Camera.focusOn(origCoord, {
-                    minZoomLevel: 16.8,
-                    maxZoomLevel: 17.5,
-                    pitch: 0,
-                    padding: routePadding,
-                    duration: 500,
-                  } as any);
-                }
-              } catch (err) {}
+          if (isNavigatingNow) {
+            // Focus immediately on Step 0 when directly entering turn-by-turn navigation
+            get().setActiveStepIndex(0);
+          } else {
+            // In setup mode, frame the entire route overview cleanly
+            const routeCoords: any[] = [];
+            if (bestDirections.instructions && Array.isArray(bestDirections.instructions)) {
+              bestDirections.instructions.forEach((inst: any) => {
+                if (inst.coordinate) routeCoords.push(inst.coordinate);
+              });
             }
-          }
+            const origCoord = getMarkerTarget(originLocation) || originLocation;
+            const destCoord = getMarkerTarget(destinationLocation) || destinationLocation;
+            if (origCoord) routeCoords.unshift(origCoord);
+            if (destCoord) routeCoords.push(destCoord);
 
-          // Show initial step marker on origin coordinate
-          const firstInst = bestDirections.instructions?.[0] as any;
-          const firstCoord = firstInst?.coordinate || origCoord;
-          if (firstCoord) {
-            const originName = originLocation?.name || originLocation?.displayName || 'Start';
-            const floorTag = originFloor?.name ? ` (${originFloor.name})` : '';
-            const stepText = firstInst?.action?.text || firstInst?.instruction || `Depart ${originName}${floorTag}`;
-            showStepMarker(mapView, firstCoord, 0, stepText);
+            const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
+            const routePadding = isDesktop
+              ? { top: 110, right: 110, bottom: 110, left: 450 }
+              : { top: 280, right: 44, bottom: 80, left: 44 };
+
+            if (routeCoords.length > 0) {
+              try {
+                mapView.Camera.focusOn(routeCoords, {
+                  minZoomLevel: 15.8,
+                  maxZoomLevel: 18.8,
+                  padding: routePadding,
+                  duration: 550,
+                } as any);
+              } catch (e) {
+                try {
+                  if (origCoord) {
+                    mapView.Camera.focusOn(origCoord, {
+                      minZoomLevel: 16.8,
+                      maxZoomLevel: 17.8,
+                      padding: routePadding,
+                      duration: 500,
+                    } as any);
+                  }
+                } catch (err) { }
+              }
+            }
+
+            const firstStep = summary?.steps?.[0];
+            const firstCoord = firstStep?.coordinate || origCoord;
+            if (summary?.steps?.length) {
+              renderRouteWaypointMarkers(
+                mapView,
+                summary.steps,
+                0,
+                activeFloor?.id,
+                (pickedStepIdx) => {
+                  get().setDirectionsMode('navigating');
+                  get().setActiveStepIndex(pickedStepIdx);
+                }
+              );
+              drawActiveStepSegmentOverlay(mapView, firstStep, bestDirections);
+            }
+            if (firstCoord) {
+              showStepMarker(
+                mapView,
+                firstCoord,
+                0,
+                firstStep?.instruction || `Start at ${originLocation?.name || 'Origin'}`,
+                {
+                  floorName: firstStep?.floorName || originFloor?.name,
+                  subtitle: firstStep?.subtext,
+                }
+              );
+            }
           }
         } catch (e) {
           console.warn('Failed to draw directions:', e);
         }
+      } else {
+        set({
+          activeDirections: null,
+          activeRouteSummary: null,
+          activeStepIndex: 0,
+          isCalculatingDirections: false,
+          lastCalculatedRouteKey: routeKey,
+        });
       }
     } catch (err) {
       console.warn('Failed to calculate directions:', err);
+      if (requestId === currentDirectionsRequestId) {
+        set({ isCalculatingDirections: false });
+      }
     }
   },
 
 
   clearDirections: () => {
-    const { mapView } = get();
+    const { mapView, mapData, kioskLocation } = get();
     if (mapView) {
       try {
         clearStepMarker(mapView);
+        clearRouteWaypointMarkers(mapView);
+        clearHighlightedStepOnPath(mapView);
         mapView.Navigation.clear();
-      } catch (e) {}
+        mapView.Camera.animateTo({ bearing: 0, pitch: 0 }, { duration: 300 });
+        if (mapData && mapView.currentFloor) {
+          syncNavigationFloorAndPathVisibility(mapView, mapData, mapView.currentFloor, null);
+        }
+      } catch (e) { }
     }
+    syncBrowserUrl({ mode: 'none' });
     set({
       activeDirections: null,
+      activeRouteSummary: null,
       activeStepIndex: 0,
+      cameraBearing: 0,
+      isCalculatingDirections: false,
+      lastCalculatedRouteKey: null,
       directionsMode: 'none',
+      originLocation: kioskLocation || null,
     });
   },
 
   closeLocationPanel: () => {
-    const { mapView } = get();
+    const { mapView, mapData, kioskLocation } = get();
     if (mapView) {
       try {
         clearStepMarker(mapView);
+        clearRouteWaypointMarkers(mapView);
+        clearHighlightedStepOnPath(mapView);
         clearSearchLocationMarker(mapView);
+        highlightSelectedSpace(mapView, null);
         mapView.Navigation.clear();
-      } catch (e) {}
+        mapView.Camera.animateTo({ bearing: 0, pitch: 0 }, { duration: 300 });
+        if (mapData && mapView.currentFloor) {
+          syncNavigationFloorAndPathVisibility(mapView, mapData, mapView.currentFloor, null);
+        }
+      } catch (e) { }
     }
 
-    if (typeof window !== 'undefined') {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.delete('location');
-        window.history.replaceState({}, '', url.toString());
-      } catch (e) {}
-    }
+    syncBrowserUrl({ mode: 'none' });
 
     set({
       selectedLocation: null,
-      originLocation: null,
+      originLocation: kioskLocation || null,
       destinationLocation: null,
       directionsMode: 'none',
       activeDirections: null,
+      activeRouteSummary: null,
       activeStepIndex: 0,
+      isCalculatingDirections: false,
+      lastCalculatedRouteKey: null,
     });
   },
 

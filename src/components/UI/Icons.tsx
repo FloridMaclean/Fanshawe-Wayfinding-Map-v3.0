@@ -64,16 +64,14 @@ export const WashroomIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size 
     className={className}
     width={size}
     height={size}
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
+    fill="currentColor"
+    viewBox="6 6 36.6 36.6"
   >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth={2}
-      d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
-    />
+    <path d="M30.74,24.95c0,.89-2.91,1.6-6.5,1.6s-6.5-.72-6.5-1.6,2.91-1.61,6.5-1.61,6.5.72,6.5,1.61" />
+    <path d="M33.15,10.74H15.34c-.27,0-.49.22-.49.49v10.44c0,.27.22.49.49.49h17.81c.27,0,.48-.22.48-.49v-10.44c0-.27-.22-.49-.48-.49ZM19.15,14.1c-.54,0-.98-.44-.98-.98,0-.08.03-.15.05-.23h-1.52c-.21,0-.38-.17-.38-.38s.17-.38.38-.38h2.46c.05,0,.1,0,.15.03.47.07.84.46.84.95,0,.54-.44.98-.98.98Z" />
+    <path d="M33.5,9.15c-.09-.05-1.89-.96-1.89-.96h-14.74s-1.79.92-1.89.96c-.09.05-.14.14-.14.39s.22.52.49.52h17.82c.27,0,.49-.27.49-.52s-.05-.34-.14-.39Z" />
+    <path d="M31.97,26.52c-1.55.93-4.42,1.56-7.71,1.56h-.04c-3.29,0-6.17-.63-7.71-1.56-.59-.36-1.21-.54-1.21-.21,0,.22,0,.44.03.66.38,4.06,4.21,7.24,8.89,7.24h.04c4.68,0,8.51-3.19,8.89-7.24.02-.22.03-.44.03-.66,0-.33-.62-.15-1.21.21Z" />
+    <path d="M29.05,34.08c0-.11-.03-.2-.09-.28-1.37.76-2.98,1.2-4.71,1.2-1.73,0-3.34-.44-4.71-1.2-.06.08-.09.18-.09.28l-.68,5.85c0,.27.22.49.49.49h10c.27,0,.49-.22.49-.49l-.68-5.85Z" />
   </svg>
 );
 
@@ -118,16 +116,18 @@ export const ElevatorIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size 
     className={className}
     width={size}
     height={size}
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
+    fill="currentColor"
+    viewBox="7 7 35 35"
   >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth={2}
-      d="M7 11l5-5 5 5M7 17l5 5 5-5"
-    />
+    <path d="M35.43,40.47H12.85c-1.13,0-2.04-.93-2.04-2.07v-17.67c0-1.14.92-2.07,2.04-2.07h22.58c1.12,0,2.04.93,2.04,2.07v17.67c0,1.14-.92,2.07-2.04,2.07ZM12.85,19.88c-.45,0-.81.38-.81.84v17.67c0,.46.36.84.81.84h22.58c.44,0,.81-.38.81-.84v-17.67c0-.46-.36-.84-.81-.84H12.85Z" />
+    <rect x="18.93" y="8.65" width="1.4" height="7.42" />
+    <path d="M16.27,12.58l-.75-.75,3.44-3.44c.28-.27.72-.28,1,0l3.44,3.44-.75.75-3.19-3.19-3.19,3.19Z" />
+    <rect x="28.29" y="8.65" width="1.4" height="7.42" />
+    <path d="M28.82,16.53c-.18,0-.36-.07-.5-.21l-3.44-3.44.75-.75,3.19,3.19,3.19-3.19.75.75-3.44,3.44c-.14.14-.32.21-.5.21Z" />
+    <circle cx="20" cy="24.5" r="2.1" />
+    <path d="M17.5 28h5v5.5h-1.2v4.5h-2.6v-4.5h-1.2V28z" />
+    <circle cx="28.5" cy="24.5" r="2.1" />
+    <path d="M26 28h5v5.5h-1.2v4.5h-2.6v-4.5H26V28z" />
   </svg>
 );
 
@@ -136,16 +136,10 @@ export const StairsIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size })
     className={className}
     width={size}
     height={size}
-    fill="none"
-    stroke="currentColor"
-    viewBox="0 0 24 24"
+    fill="currentColor"
+    viewBox="7 8 35 33"
   >
-    <path
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth={2}
-      d="M3 19h4v-4h4v-4h4V7h4"
-    />
+    <path d="M40.5,11.21v2.6h-6.08v6.08h-6.08v6.08h-6.08v6.08h-6.08v6.08h-7.87v-2.6h6.08v-6.08h6.08v-6.08h6.08v-6.08h6.08v-6.08h7.88Z" />
   </svg>
 );
 
@@ -625,6 +619,87 @@ export const RestartIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }
       strokeWidth={2}
       d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
     />
+  </svg>
+);
+
+export const BusStopIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    className={className}
+    width={size}
+    height={size}
+    fill="currentColor"
+    viewBox="8 6 33 37"
+  >
+    <path d="M32.13,37.09v2.26c0,1.04.85,1.89,1.89,1.89s1.89-.84,1.89-1.89c0-.58-.03-2.26-.03-2.26h2.49v-13.37s-.69-6.77-.97-9.46c-.32-3-1.01-3.87-3.12-4.87-3.03-1.43-6.41-2.02-9.98-2.02s-6.95.59-9.98,2.02c-2.11.99-2.8,1.87-3.11,4.87-.28,2.69-.97,9.46-.97,9.46v13.37h2.49s-.03,1.68-.03,2.26c0,1.04.84,1.89,1.89,1.89s1.89-.84,1.89-1.89v-2.26h15.65ZM12.71,30.79c0-1.04.84-1.88,1.88-1.88s1.88.84,1.88,1.88-.84,1.88-1.88,1.88-1.88-.84-1.88-1.88ZM32.14,30.79c0-1.04.84-1.88,1.88-1.88s1.88.84,1.88,1.88-.84,1.88-1.88,1.88-1.88-.84-1.88-1.88ZM18.5,11.62c-.47,0-.86-.38-.86-.86s.38-.86.86-.86h11.68c.48,0,.86.38.86.86s-.38.86-.86.86h-11.68ZM14.02,23.82c-.77,0-1.34-.62-1.28-1.38.22-3.01.4-4.71.76-7.72.08-.64.63-1.11,1.47-1.11h18.69c.83,0,1.39.51,1.47,1.16.41,3.18.55,4.58.77,7.66.06.87-.53,1.39-1.2,1.39H14.02Z" />
+  </svg>
+);
+
+export const BikeParkingIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    className={className}
+    width={size}
+    height={size}
+    fill="none"
+    stroke="currentColor"
+    viewBox="0 0 24 24"
+  >
+    <circle cx="5.5" cy="17.5" r="3.5" strokeWidth={2} />
+    <circle cx="18.5" cy="17.5" r="3.5" strokeWidth={2} />
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth={2}
+      d="M15 6a1 1 0 100-2 1 1 0 000 2zm-3 11.5V14l-3-3 4-3 2 3h2"
+    />
+  </svg>
+);
+
+export const CompassIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    className={className}
+    width={size}
+    height={size}
+    fill="none"
+    stroke="currentColor"
+    viewBox="0 0 24 24"
+  >
+    <circle cx="12" cy="12" r="9" strokeWidth={1.8} />
+    <polygon points="12,5 14.5,12 12,11 9.5,12" fill="#e1251b" stroke="none" />
+    <polygon points="12,19 14.5,12 12,13 9.5,12" fill="currentColor" stroke="none" opacity={0.45} />
+  </svg>
+);
+
+export const MyLocationIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    className={className}
+    width={size}
+    height={size}
+    fill="none"
+    stroke="currentColor"
+    viewBox="0 0 24 24"
+  >
+    <circle cx="12" cy="12" r="3.2" fill="currentColor" />
+    <circle cx="12" cy="12" r="7.5" strokeWidth={2} />
+    <path strokeLinecap="round" strokeWidth={2} d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22" />
+  </svg>
+);
+
+export const CrosshairPickIcon: React.FC<IconProps> = ({ className = 'w-4 h-4', size }) => (
+  <svg
+    className={className}
+    width={size}
+    height={size}
+    fill="none"
+    stroke="currentColor"
+    viewBox="0 0 24 24"
+  >
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth={2}
+      d="M12 21s-6-5.2-6-10a6 6 0 1112 0c0 4.8-6 10-6 10z"
+    />
+    <circle cx="12" cy="11" r="2" strokeWidth={2} />
   </svg>
 );
 

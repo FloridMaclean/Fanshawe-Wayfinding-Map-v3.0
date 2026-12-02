@@ -46,13 +46,18 @@
   background: rgba(0, 0, 0, 0.3);
 }
 
-/* Enforce 100% full opacity on Building Markers */
-.building-marker-badge,
-[id^="building-marker-"],
-div:has(> .building-marker-badge),
-div:has(> [id^="building-marker-"]) {
-  opacity: 1 !important;
-  visibility: visible !important;
+/* Smooth transitions on Building Markers without overriding zoom-based fade */
+.building-marker-badge {
+  visibility: visible;
+}
+
+/* Hide horizontal scrollbar on compact leg strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @keyframes fadeIn {
